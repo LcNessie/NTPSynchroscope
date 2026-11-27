@@ -1,0 +1,105 @@
+# ==============================================================================
+# NTP Synchroscope — .gitignore
+# Python + Windows / macOS / Linux + IDEs + Packaging + Test/Lint Caches
+# ==============================================================================
+
+# --- Byte-compiled / optimized / DLL files ---
+__pycache__/
+*.py[codz]
+*$py.class
+*.so
+
+# --- Virtual environments ---
+.Python
+.venv/
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+.python-version
+
+# --- Unit test / coverage / linter / type-checker caches ---
+.pytest_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+htmlcov/
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.pyre/
+.pytype/
+.ruff_cache/
+.flake8
+
+# --- Distribution / packaging / executable builds (PyInstaller, setuptools, etc.) ---
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+*.manifest
+# Uncomment if you don't want to track custom PyInstaller spec files:
+# *.spec
+
+# --- Logs, local overrides & environment files ---
+*.log
+*.local.json
+*.local.toml
+.env
+.env.*
+!.env.example
+
+# --- IDEs & editors ---
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+.project
+.pydevproject
+.settings/
+*.sublime-workspace
+*.sublime-project
+.spyderproject
+.spyproject
+.ropeproject
+
+# --- OS & Cloud Sync (Windows, Google Drive, macOS, Linux) ---
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+[Dd]esktop.ini
+$RECYCLE.BIN/
+*.lnk
+*.tmp
+*.bak
+*.orig
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Trash-*
+.directory
