@@ -5,6 +5,8 @@ Uses only Python standard library (unittest + unittest.mock) with zero live netw
 or real Windows Registry dependencies.
 """
 
+import csv
+import io
 from pathlib import Path
 import queue
 import socket
@@ -531,6 +533,109 @@ class TestTkinterUIAndRegressions(unittest.TestCase):
             self.assertAlmostEqual(float(dial.canvas.itemcget(dial.sync_arc_id, "extent")), 30.0, places=2)
             app._on_close()
 
+    def test_kod_warning_lamp_states_and_counter(self):
+        """Regression: KoD annunciator lamp starts dim, lights amber on RATE (with counter), red on DENY."""
+        with mock.patch.object(nts.SynchroscopeDial, "_poll_loop", return_value=None):
+            dial = nts.SynchroscopeDial(
+                self.root,
+                server="pool.ntp.org",
+                trace_color="#c56cf0",
+                size=330,
+                full_scale_ms=5.0,
+                auto_scale=True,
+            )
+
+        # Initially dim / off
+        self.assertEqual(dial.kod_count, 0)
+        self.assertIsNone(dial.kod_active_kind)
+        self.assertEqual(dial.canvas.itemcget(dial.kod_led_id, "fill"), "#2a2d30")
+        self.assertEqual(dial.canvas.itemcget(dial.kod_label_id, "text"), "KoD")
+        self.assertEqual(dial.canvas.itemcget(dial.outer_bezel_id, "outline"), "#5f6368")
+
+        # First KoD RATE -> amber LED, amber bezel, "KoD RATE"
+        dial._enqueue(("kod_rate", {"ref_id": "RATE", "interval": 32.0, "is_lan": False}))
+        dial.process_updates()
+        self.assertEqual(dial.kod_count, 1)
+        self.assertEqual(dial.canvas.itemcget(dial.kod_led_id, "fill"), "#f39c12")
+        self.assertEqual(dial.canvas.itemcget(dial.kod_label_id, "text"), "KoD RATE")
+        self.assertEqual(dial.canvas.itemcget(dial.outer_bezel_id, "outline"), "#f39c12")
+
+        # Second KoD RATE -> counter increments to "KoD ×2"
+        dial._enqueue(("kod_rate", {"ref_id": "RATE", "interval": 64.0, "is_lan": False}))
+        dial.process_updates()
+        self.assertEqual(dial.kod_count, 2)
+        self.assertEqual(dial.canvas.itemcget(dial.kod_label_id, "text"), "KoD ×2")
+
+        # Pulse step runs cleanly without errors
+        dial.animate_step()
+
+        # KoD DENY -> red alarm LED, red bezel, "KoD DENY"
+        dial._enqueue(("kod_stop", {"ref_id": "DENY", "is_lan": False}))
+        dial.process_updates()
+        self.assertEqual(dial.kod_active_kind, "DENY")
+        self.assertEqual(dial.canvas.itemcget(dial.kod_led_id, "fill"), "#ff3b30")
+        self.assertEqual(dial.canvas.itemcget(dial.kod_label_id, "text"), "KoD DENY")
+        self.assertEqual(dial.canvas.itemcget(dial.outer_bezel_id, "outline"), "#ff3b30")
+
+    def test_unreachable_and_kod_stopped_peers_excluded_from_spread(self):
+        """Regression: timed-out or KoD-stopped peers must not skew the inter-server spread bar."""
+        with mock.patch.object(nts.SynchroscopeDial, "_poll_loop", return_value=None):
+            app = nts.SynchroscopeApp(
+                self.root,
+                ["192.168.1.26", "192.168.1.28", "time.esa.int"],
+                "Test",
+            )
+            self.root.update()
+            app.dials[0].ema_error_ms = -1.0
+            app.dials[1].ema_error_ms = -1.5
+            app.dials[2].ema_error_ms = -11.0
+            app._update_diff_bar()
+            self.assertIn("across 3 peers: 10.000 ms", app.diff_label.cget("text"))
+
+            # Simulate timeout on 3rd dial -> excluded from comparison
+            app.dials[2]._enqueue(("err", "timed out"))
+            app.dials[2].process_updates()
+            app._update_diff_bar()
+            self.assertFalse(app.dials[2].is_healthy)
+            self.assertIn("192.168.1.26 − 192.168.1.28", app.diff_label.cget("text"))
+            self.assertIn("-0.500 ms", app.diff_label.cget("text"))
+            app._on_close()
+
+    def test_four_dials_use_two_by_two_grid_and_avoid_sync_green_trace(self):
+        """Regression: 4 dials lay out as 2x2 and trace colors stay distinct from #2ecc71 sync green."""
+        with mock.patch.object(nts.SynchroscopeDial, "_poll_loop", return_value=None):
+            app = nts.SynchroscopeApp(
+                self.root,
+                ["192.168.1.26", "192.168.1.28", "time.google.com", "time.esa.int"],
+                "Test",
+            )
+            self.root.update()
+            positions = [(int(d.grid_info()["row"]), int(d.grid_info()["column"])) for d in app.dials]
+            self.assertEqual(positions, [(0, 0), (0, 1), (1, 0), (1, 1)])
+            self.assertNotIn("#2ecc71", [d.trace_color for d in app.dials])
+            app._on_close()
+
+    def test_chart_export_csv_writes_chronological_utc_rows(self):
+        chart = nts.OffsetStripChart(self.root)
+        base = time.monotonic()
+        chart.register_server("192.168.1.26", "#00d2ff")
+        chart.register_server("time.google.com", "#c56cf0")
+        chart.add_point("192.168.1.26", base - 2.0, -1.125)
+        chart.add_point("time.google.com", base - 5.0, +0.250)
+        chart.add_point("192.168.1.26", base - 1.0, -0.900)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_csv = Path(tmpdir) / "export.csv"
+            count = chart.export_csv(out_csv)
+            self.assertEqual(count, 3)
+            with open(out_csv, newline="", encoding="utf-8") as fh:
+                rows = list(csv.reader(fh))
+
+        self.assertEqual(rows[0], ["timestamp_utc", "server", "local_error_ms"])
+        self.assertEqual([r[1] for r in rows[1:]], ["time.google.com", "192.168.1.26", "192.168.1.26"])
+        self.assertEqual([r[2] for r in rows[1:]], ["0.250", "-1.125", "-0.900"])
+        self.assertTrue(all(r[0].endswith("+00:00") for r in rows[1:]))
+
 
 class TestConfigFile(unittest.TestCase):
     """Unit & regression tests for ntpsynchroscope.conf loading and CLI config overrides."""
@@ -617,6 +722,23 @@ class TestConfigFile(unittest.TestCase):
         path2, servers2 = nts.parse_cli_args(["--config=other.conf"])
         self.assertEqual(path2, "other.conf")
         self.assertEqual(servers2, [])
+
+    def test_cli_help_and_version_exit_cleanly(self):
+        """Regression: --help and --version must print info and exit 0 instead of querying '--help'."""
+        for flag in ("--help", "--version"):
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    nts.parse_cli_args([flag])
+            self.assertEqual(ctx.exception.code, 0)
+            self.assertTrue(len(buf.getvalue()) > 0)
+
+    def test_effective_ema_alpha_scales_for_slow_polls(self):
+        """Regression: 16s public polls must converge faster than raw 1s ema_alpha=0.35."""
+        self.assertAlmostEqual(nts.effective_ema_alpha(0.35, 1.0), 0.35)
+        self.assertAlmostEqual(nts.effective_ema_alpha(0.35, 16.0), 0.85)
+        self.assertAlmostEqual(nts.effective_ema_alpha(0.95, 16.0), 0.95)
+        self.assertEqual(nts.effective_ema_alpha(1.0, 16.0), 1.0)
 
 
 if __name__ == "__main__":

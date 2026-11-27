@@ -7,9 +7,12 @@ and plots a live rolling offset diagram below the synchroscope dials.
 Uses only Python standard library.
 """
 
+import argparse
 from collections import deque
 import configparser
+import csv
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import ipaddress
 import math
 from pathlib import Path
@@ -21,6 +24,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from tkinter import filedialog
 
 try:
     import winreg
@@ -28,6 +32,7 @@ except ImportError:
     winreg = None
 
 # --- Configuration ---
+__version__ = "1.0.0"
 LAN_POLL_INTERVAL_SEC = 1.0
 PUBLIC_POLL_INTERVAL_SEC = 16.0  # Polite floor for public / pool.ntp.org servers
 MAX_BACKOFF_INTERVAL_SEC = 256.0
@@ -46,7 +51,7 @@ DEFAULT_CHART_WINDOW_SEC = 300
 MAX_HISTORY_SEC = 960
 
 DIAL_SIZE = 330
-TRACE_COLORS = ["#00d2ff", "#ff9f43", "#c56cf0", "#2ecc71", "#ff6b81", "#feca57"]
+TRACE_COLORS = ["#00d2ff", "#ff9f43", "#c56cf0", "#feca57", "#ff6b81", "#1abc9c"]
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "ntpsynchroscope.conf"
 
 
@@ -153,30 +158,60 @@ def load_config(path: str | Path | None = None) -> AppConfig:
 
 
 def parse_cli_args(argv: list[str] | None = None) -> tuple[str | None, list[str]]:
-    """Extract optional '--config <path>' and positional server overrides from argv."""
-    args = list(sys.argv[1:] if argv is None else argv)
-    config_path: str | None = None
+    """Parse CLI arguments including --help, --version, --config, and optional server overrides."""
+    parser = argparse.ArgumentParser(
+        prog="ntpsynchroscope",
+        description=(
+            "Multi-server analog NTP synchroscope & rolling offset chart. "
+            "Reads registered Windows Time peers and ntpsynchroscope.conf by default."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  python ntpsynchroscope.py\n"
+            "  python ntpsynchroscope.py --config custom.conf\n"
+            "  python ntpsynchroscope.py 192.168.1.26 192.168.1.28 time.google.com"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "-c", "--config",
+        dest="config_path",
+        metavar="PATH",
+        help="Path to a custom ntpsynchroscope.conf file.",
+    )
+    parser.add_argument(
+        "-V", "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
+        "servers",
+        nargs="*",
+        help="Optional NTP server hostnames/IPs (overrides registry and config).",
+    )
+
+    ns = parser.parse_args(sys.argv[1:] if argv is None else argv)
     servers: list[str] = []
     seen: set[str] = set()
-
-    i = 0
-    while i < len(args):
-        token = args[i]
-        if token in ("--config", "-c") and i + 1 < len(args):
-            config_path = args[i + 1]
-            i += 2
-            continue
-        if token.startswith("--config="):
-            config_path = token.split("=", 1)[1]
-            i += 1
-            continue
+    for token in ns.servers:
         host = token.split(",", 1)[0].strip()
         if host and host.lower() not in seen:
             seen.add(host.lower())
             servers.append(host)
-        i += 1
+    return ns.config_path, servers
 
-    return config_path, servers
+
+def effective_ema_alpha(base_alpha: float, interval_sec: float) -> float:
+    """
+    Scale EMA weight for slower poll intervals (e.g. 16s public servers) so the
+    needle converges in a reasonable wall-clock time instead of lagging for >1 minute.
+    """
+    if base_alpha >= 1.0:
+        return 1.0
+    if interval_sec <= 1.0:
+        return base_alpha
+    scaled = 1.0 - (1.0 - base_alpha) ** interval_sec
+    return max(base_alpha, min(0.85, scaled))
 
 
 def get_registered_ntp_servers() -> list[str]:
@@ -342,11 +377,15 @@ class SynchroscopeDial(tk.Frame):
         self.classified = False
         self.poll_interval_sec = self.config.public_interval_sec
         self.kod_state: str | None = None  # None, "RATE", "DENY", "RSTR"
+        self.kod_active_kind: str | None = None
+        self.kod_count = 0
+        self._kod_blink_on: bool | None = None
 
         self.current_angle = 0.0
         self.target_angle = 0.0
         self.ema_error_ms: float | None = None
         self.last_raw_error_ms: float | None = None
+        self.is_healthy = True
         self.result_queue: queue.Queue = queue.Queue(maxsize=4)
 
         self.canvas = tk.Canvas(
@@ -376,9 +415,14 @@ class SynchroscopeDial(tk.Frame):
         self.remove_btn.place(x=self.size - 24, y=4)
 
         self.tick_label_ids: list[tuple[int, int]] = []
+        self.outer_bezel_id = None
         self.scale_badge_id = None
         self.poll_badge_id = None
         self.sync_arc_id = None
+        self.kod_box_id = None
+        self.kod_glow_id = None
+        self.kod_led_id = None
+        self.kod_label_id = None
         self._draw_static_dial()
         self._draw_needle_and_readouts()
 
@@ -403,7 +447,7 @@ class SynchroscopeDial(tk.Frame):
         cx, cy = self.cx, self.cy
 
         # Outer metallic bezel & dark dial face
-        self.canvas.create_oval(
+        self.outer_bezel_id = self.canvas.create_oval(
             cx - r - 15, cy - r - 15, cx + r + 15, cy + r + 15,
             fill="#25282c", outline="#5f6368", width=4,
         )
@@ -472,6 +516,27 @@ class SynchroscopeDial(tk.Frame):
             cx, cy + int(r * 0.56),
             text="probing...",
             fill="#80868b",
+            font=("Consolas", 8, "bold"),
+        )
+
+        # Top-left recessed KoD annunciator warning lamp (dim until triggered)
+        self.kod_box_id = self.canvas.create_rectangle(
+            4, 4, 94, 25,
+            fill="#1b1e21", outline="#32363a", width=1,
+        )
+        self.kod_glow_id = self.canvas.create_oval(
+            9, 7, 23, 21,
+            fill="", outline="", width=2,
+        )
+        self.kod_led_id = self.canvas.create_oval(
+            11, 9, 21, 19,
+            fill="#2a2d30", outline="#45494e", width=1,
+        )
+        self.kod_label_id = self.canvas.create_text(
+            27, 14,
+            text="KoD",
+            anchor=tk.W,
+            fill="#4f5459",
             font=("Consolas", 8, "bold"),
         )
 
@@ -611,6 +676,26 @@ class SynchroscopeDial(tk.Frame):
             wait_sec = max(0.05, self.poll_interval_sec - elapsed)
             self.stop_event.wait(wait_sec)
 
+    def _trigger_kod_lamp(self, kod_kind: str):
+        """Latch the KoD annunciator lamp and highlight the dial bezel."""
+        self.kod_count += 1
+        self.kod_active_kind = kod_kind
+        self._kod_blink_on = None
+
+        if kod_kind in ("DENY", "RSTR"):
+            self.canvas.itemconfig(self.kod_box_id, fill="#2d1517", outline="#ff3b30")
+            self.canvas.itemconfig(self.kod_led_id, fill="#ff3b30", outline="#ffb3ae")
+            self.canvas.itemconfig(self.kod_glow_id, outline="#ff3b30")
+            self.canvas.itemconfig(self.kod_label_id, text=f"KoD {kod_kind}", fill="#ff6b6b")
+            self.canvas.itemconfig(self.outer_bezel_id, outline="#ff3b30")
+        else:
+            label = f"KoD ×{self.kod_count}" if self.kod_count > 1 else "KoD RATE"
+            self.canvas.itemconfig(self.kod_box_id, fill="#2a2112", outline="#f39c12")
+            self.canvas.itemconfig(self.kod_led_id, fill="#f39c12", outline="#fde3a7")
+            self.canvas.itemconfig(self.kod_glow_id, outline="#f39c12")
+            self.canvas.itemconfig(self.kod_label_id, text=label, fill="#f39c12")
+            self.canvas.itemconfig(self.outer_bezel_id, outline="#f39c12")
+
     def _update_poll_badge(self, is_lan: bool, interval: float, kod: str | None = None):
         if kod in ("DENY", "RSTR"):
             self.canvas.itemconfig(self.poll_badge_id, text=f"KoD {kod} · STOPPED", fill="#ff6b6b")
@@ -650,10 +735,11 @@ class SynchroscopeDial(tk.Frame):
 
             self._update_poll_badge(payload["is_lan"], payload["interval"], payload["kod"])
             self.last_raw_error_ms = err_ms
+            self.is_healthy = True
             if self.ema_error_ms is None:
                 self.ema_error_ms = err_ms
             else:
-                alpha = self.config.ema_alpha
+                alpha = effective_ema_alpha(self.config.ema_alpha, payload["interval"])
                 self.ema_error_ms = alpha * err_ms + (1.0 - alpha) * self.ema_error_ms
 
             if self.auto_scale:
@@ -688,6 +774,7 @@ class SynchroscopeDial(tk.Frame):
             return True, (payload["ts"], err_ms)
 
         if kind == "kod_rate":
+            self._trigger_kod_lamp("RATE")
             self._update_poll_badge(payload["is_lan"], payload["interval"], "RATE")
             self.canvas.itemconfig(self.needle, fill="#f39c12")
             self.canvas.itemconfig(self.counterweight, fill="#f39c12")
@@ -699,6 +786,9 @@ class SynchroscopeDial(tk.Frame):
             return True, None
 
         if kind == "kod_stop":
+            self.last_raw_error_ms = None
+            self.is_healthy = False
+            self._trigger_kod_lamp(payload["ref_id"])
             self._update_poll_badge(payload["is_lan"], 0, payload["ref_id"])
             self.canvas.itemconfig(self.needle, fill="#7f8c8d")
             self.canvas.itemconfig(self.counterweight, fill="#7f8c8d")
@@ -720,6 +810,7 @@ class SynchroscopeDial(tk.Frame):
 
         # Error / timeout
         self.last_raw_error_ms = None
+        self.is_healthy = False
         self.canvas.itemconfig(self.needle, fill="#7f8c8d")
         self.canvas.itemconfig(self.counterweight, fill="#7f8c8d")
         self.canvas.itemconfig(
@@ -752,6 +843,16 @@ class SynchroscopeDial(tk.Frame):
 
         self.canvas.coords(self.needle, cx, cy, tip_x, tip_y)
         self.canvas.coords(self.counterweight, cx, cy, tail_x, tail_y)
+
+        if self.kod_active_kind is not None:
+            blink_on = bool(int(time.monotonic() * 2.0) % 2)
+            if blink_on != self._kod_blink_on:
+                self._kod_blink_on = blink_on
+                if self.kod_active_kind in ("DENY", "RSTR"):
+                    glow = "#ff3b30" if blink_on else "#5c1b18"
+                else:
+                    glow = "#f39c12" if blink_on else "#5c3f0d"
+                self.canvas.itemconfig(self.kod_glow_id, outline=glow)
 
 
 class OffsetStripChart(tk.Frame):
@@ -796,6 +897,21 @@ class OffsetStripChart(tk.Frame):
 
         tk.Button(
             right_box,
+            text="Export CSV",
+            command=self._on_export_csv,
+            bg="#2c2f33",
+            fg="#bdc1c6",
+            activebackground="#3c4043",
+            font=("Consolas", 8, "bold"),
+            relief=tk.FLAT,
+            bd=0,
+            padx=6,
+            pady=1,
+            cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(6, 0))
+
+        tk.Button(
+            right_box,
             text="Clear",
             command=self.clear,
             bg="#2c2f33",
@@ -807,7 +923,7 @@ class OffsetStripChart(tk.Frame):
             padx=6,
             pady=1,
             cursor="hand2",
-        ).pack(side=tk.LEFT, padx=(6, 0))
+        ).pack(side=tk.LEFT, padx=(4, 0))
 
         self.canvas = tk.Canvas(
             self,
@@ -854,6 +970,35 @@ class OffsetStripChart(tk.Frame):
         for buf in self.history.values():
             buf.clear()
         self.redraw()
+
+    def export_csv(self, filepath: str | Path) -> int:
+        """Write all recorded offset samples to CSV sorted chronologically. Returns row count."""
+        wall_offset = time.time() - time.monotonic()
+        rows: list[tuple[float, str, float]] = []
+        for server, buf in self.history.items():
+            for mono_ts, err_ms in buf:
+                rows.append((mono_ts + wall_offset, server, err_ms))
+        rows.sort(key=lambda r: r[0])
+
+        with open(filepath, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["timestamp_utc", "server", "local_error_ms"])
+            for epoch_ts, server, err_ms in rows:
+                iso_utc = datetime.fromtimestamp(epoch_ts, tz=timezone.utc).isoformat(timespec="milliseconds")
+                writer.writerow([iso_utc, server, f"{err_ms:.3f}"])
+        return len(rows)
+
+    def _on_export_csv(self):
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title="Export Offset History to CSV",
+            defaultextension=".csv",
+            initialfile=f"ntpsynchroscope_{stamp}.csv",
+            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+        )
+        if path:
+            self.export_csv(path)
 
     def redraw(self):
         c = self.canvas
@@ -1176,7 +1321,7 @@ class SynchroscopeApp:
 
     def _relayout_dials(self):
         count = len(self.dials)
-        cols = min(3, max(1, count))
+        cols = 2 if count == 4 else min(3, max(1, count))
         for idx, dial in enumerate(self.dials):
             dial.grid_forget()
             dial.grid(row=idx // cols, column=idx % cols, padx=4, pady=4)
@@ -1205,9 +1350,13 @@ class SynchroscopeApp:
             self.diff_label.configure(text="Add another server above to compare inter-server Δ")
             return
 
-        valid = [(d.server, d.ema_error_ms) for d in self.dials if d.ema_error_ms is not None]
+        valid = [
+            (d.server, d.ema_error_ms)
+            for d in self.dials
+            if d.ema_error_ms is not None and d.is_healthy
+        ]
         if len(valid) < 2:
-            self.diff_label.configure(text="Inter-server comparison: waiting for samples...")
+            self.diff_label.configure(text="Inter-server comparison: waiting for active samples...")
             return
 
         if len(valid) == 2:
