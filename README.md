@@ -10,7 +10,7 @@ Built with **Python 3.10+ standard library only** (`tkinter`, `socket`, `struct`
 - **Analog phase-sync dial:** Damped 60 FPS needle animation, fixed `±0.5 ms` green **IN SYNC** target arc that rescales dynamically with the meter range, and **Auto** ranging with boundary hysteresis (plus manual `±1` to `±500 ms` presets).
 - **Polite public/pool protection:** Automatically classifies private LAN servers (`1 s` poll) vs. public / `pool.ntp.org` servers (`16 s` poll) and honors **RFC 5905 Kiss-o'-Death (`RATE`, `DENY`, `RSTR`)** backoff with a pulsing annunciator warning lamp on each dial.
 - **Live offset history chart:** Color-coded rolling strip chart (`2m` / `5m` / `15m`) with a shaded sync band and an **inter-server Δ** footer that cancels out local PC clock error.
-- **Zero-dependency test suite:** 32 deterministic unit and regression tests using `unittest` and `unittest.mock`.
+- **Zero-dependency test suite:** 33 deterministic unit and regression tests using `unittest` and `unittest.mock`.
 
 ## Requirements
 
@@ -48,7 +48,7 @@ NTPSynchroscope/
 ├── ntpsynchroscope.conf         # User-editable INI configuration file
 ├── tests/
 │   ├── __init__.py
-│   └── test_ntpsynchroscope.py  # 32 unit & regression tests (offline, fully mocked)
+│   └── test_ntpsynchroscope.py  # 33 unit & regression tests (offline, fully mocked)
 ├── Documentation/
 │   ├── MANUAL.md                # Full operator manual, dial guide & config reference
 │   └── CONTRIBUTE.md            # Architecture, testing & contribution guidelines

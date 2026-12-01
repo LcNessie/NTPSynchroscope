@@ -18,10 +18,11 @@ Standard NTP computes `offset = server_time − local_time`. NTP Synchroscope ne
 | **Ahead of server (fast)** | Positive (`+`) | Right (`FAST →`) | `FAST (Local Ahead)` |
 
 ### Dial Elements
-- **Green IN SYNC Arc (12 o'clock):** Represents the fixed `±in_sync_tolerance_ms` window (default **`±0.5 ms`**). Its angular width rescales dynamically whenever the meter range changes (with a `1.5°` minimum visible floor on very wide scales).
+- **Green IN SYNC Arc & Yellow Caution Arc (12 o'clock):** The green arc represents the tight `±in_sync_tolerance_ms` window (default **`±0.5 ms`**), layered on top of a wider yellow caution arc (`±warn_tolerance_ms`, default **`±1.0 ms`**). Both rescale dynamically whenever the meter range changes (with a `1.5°` minimum visible floor on very wide scales). Set `warn_tolerance_ms = 0` in `ntpsynchroscope.conf` to hide the yellow band.
 - **Needle Color:**
-  - **Green:** Smoothed (EMA) error is within `±in_sync_tolerance_ms`.
-  - **Red:** Outside sync tolerance.
+  - **Green:** Smoothed (EMA) error is within `±in_sync_tolerance_ms` (`±0.5 ms`).
+  - **Yellow:** Within the outer caution band (`±0.5` to `±1.0 ms`).
+  - **Red:** Outside the caution band.
   - **Amber:** `KoD RATE` received on the last poll.
   - **Grey:** Server unreachable / timed out, or polling stopped after `KoD DENY` / `RSTR`.
 - **Dial Center Badges:**
@@ -108,6 +109,7 @@ By default, NTP Synchroscope reads `ntpsynchroscope.conf` in the same folder as 
 | `[display]` | `auto_scale` | bool | `true` | — | Start dials in Auto-ranging mode |
 | `[display]` | `default_scale_ms` | float | `5.0` | `0.1 .. 5000.0` | Initial/fixed dial full-scale range (ms) |
 | `[display]` | `in_sync_tolerance_ms` | float | `0.5` | `0.01 .. 500.0` | Fixed `±ms` window for green arc, lock status, and chart band |
+| `[display]` | `warn_tolerance_ms` | float | `1.0` | `0.0 .. 5000.0` | Outer `±ms` yellow caution arc behind green (`0` hides it) |
 | `[display]` | `chart_window_sec` | int | `300` | `30 .. 960` | Default chart rolling window in seconds (`120`, `300`, `900`) |
 | `[display]` | `dial_size` | int | `330` | `220 .. 600` | Dial canvas width/diameter in pixels |
 

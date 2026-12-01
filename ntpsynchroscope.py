@@ -45,6 +45,7 @@ SCALE_PRESETS_MS = [1.0, 2.0, 5.0, 10.0, 50.0, 500.0]
 AUTO_SCALE_STEPS_MS = [1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 5000.0]
 DEFAULT_SCALE_MS = 5.0
 IN_SYNC_TOLERANCE_MS = 0.5  # Fixed +/- ms window shown by the green arc & chart band
+WARN_TOLERANCE_MS = 1.0     # Outer +/- ms caution window shown by the yellow arc behind green
 
 CHART_WINDOWS_SEC = [("2m", 120), ("5m", 300), ("15m", 900)]
 DEFAULT_CHART_WINDOW_SEC = 300
@@ -68,6 +69,7 @@ class AppConfig:
     auto_scale: bool = True
     default_scale_ms: float = DEFAULT_SCALE_MS
     in_sync_tolerance_ms: float = IN_SYNC_TOLERANCE_MS
+    warn_tolerance_ms: float = WARN_TOLERANCE_MS
     chart_window_sec: int = DEFAULT_CHART_WINDOW_SEC
     dial_size: int = DIAL_SIZE
     config_path: str | None = None
@@ -151,6 +153,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     cfg.auto_scale = get_bool("display", "auto_scale", cfg.auto_scale)
     cfg.default_scale_ms = get_float("display", "default_scale_ms", cfg.default_scale_ms, 0.1, 5000.0)
     cfg.in_sync_tolerance_ms = get_float("display", "in_sync_tolerance_ms", cfg.in_sync_tolerance_ms, 0.01, 500.0)
+    cfg.warn_tolerance_ms = get_float("display", "warn_tolerance_ms", cfg.warn_tolerance_ms, 0.0, 5000.0)
     cfg.chart_window_sec = get_int("display", "chart_window_sec", cfg.chart_window_sec, 30, MAX_HISTORY_SEC)
     cfg.dial_size = get_int("display", "dial_size", cfg.dial_size, 220, 600)
 
@@ -418,6 +421,7 @@ class SynchroscopeDial(tk.Frame):
         self.outer_bezel_id = None
         self.scale_badge_id = None
         self.poll_badge_id = None
+        self.warn_arc_id = None
         self.sync_arc_id = None
         self.kod_box_id = None
         self.kod_glow_id = None
@@ -456,7 +460,19 @@ class SynchroscopeDial(tk.Frame):
             fill="#101214", outline="#3c4043", width=2,
         )
 
-        # Green "IN SYNC" target window at 12 o'clock (fixed +/- IN_SYNC_TOLERANCE_MS, scaled to range)
+        # Yellow caution window behind the green arc (fixed +/- warn_tolerance_ms, scaled to range)
+        warn_start, warn_extent, warn_visible = self._warn_arc_geometry()
+        self.warn_arc_id = self.canvas.create_arc(
+            cx - r + 4, cy - r + 4, cx + r - 4, cy + r - 4,
+            start=warn_start,
+            extent=warn_extent,
+            style=tk.ARC,
+            outline="#f1c40f",
+            width=7,
+            state=tk.NORMAL if warn_visible else tk.HIDDEN,
+        )
+
+        # Green "IN SYNC" target window at 12 o'clock (fixed +/- in_sync_tolerance_ms, scaled to range)
         arc_start, arc_extent = self._sync_arc_geometry()
         self.sync_arc_id = self.canvas.create_arc(
             cx - r + 4, cy - r + 4, cx + r - 4, cy + r - 4,
@@ -575,10 +591,19 @@ class SynchroscopeDial(tk.Frame):
             font=("Consolas", 9),
         )
 
-    def _sync_arc_geometry(self) -> tuple[float, float]:
-        half_deg = min(150.0, (self.config.in_sync_tolerance_ms / self.full_scale_ms) * 150.0)
+    def _arc_geometry(self, tolerance_ms: float) -> tuple[float, float]:
+        half_deg = min(150.0, (tolerance_ms / self.full_scale_ms) * 150.0)
         visual_half_deg = max(0.75, half_deg)
-        return 90.0 - visual_half_deg, 2.0 * visual_half_deg
+        return (90.0 - visual_half_deg) % 360.0, 2.0 * visual_half_deg
+
+    def _sync_arc_geometry(self) -> tuple[float, float]:
+        return self._arc_geometry(self.config.in_sync_tolerance_ms)
+
+    def _warn_arc_geometry(self) -> tuple[float, float, bool]:
+        if self.config.warn_tolerance_ms <= self.config.in_sync_tolerance_ms:
+            return 90.0, 0.0, False
+        start, extent = self._arc_geometry(self.config.warn_tolerance_ms)
+        return start, extent, True
 
     def set_scale(self, full_scale_ms: float, auto: bool):
         self.auto_scale = auto
@@ -596,6 +621,13 @@ class SynchroscopeDial(tk.Frame):
         for i, item_id in self.tick_label_ids:
             val = (i / 10.0) * self.full_scale_ms
             self.canvas.itemconfig(item_id, text=format_tick_label(val, self.full_scale_ms))
+        warn_start, warn_extent, warn_visible = self._warn_arc_geometry()
+        self.canvas.itemconfig(
+            self.warn_arc_id,
+            start=warn_start,
+            extent=warn_extent,
+            state=tk.NORMAL if warn_visible else tk.HIDDEN,
+        )
         arc_start, arc_extent = self._sync_arc_geometry()
         self.canvas.itemconfig(self.sync_arc_id, start=arc_start, extent=arc_extent)
         self.canvas.itemconfig(self.scale_badge_id, text=f"±{self.full_scale_ms:g} ms")
@@ -823,8 +855,14 @@ class SynchroscopeDial(tk.Frame):
     def _update_target_and_style(self) -> bool:
         clamped = max(-self.full_scale_ms, min(self.full_scale_ms, self.ema_error_ms))
         self.target_angle = (clamped / self.full_scale_ms) * 150.0
-        in_sync = abs(self.ema_error_ms) <= self.config.in_sync_tolerance_ms
-        color = "#2ecc71" if in_sync else "#ff3b30"
+        abs_err = abs(self.ema_error_ms)
+        in_sync = abs_err <= self.config.in_sync_tolerance_ms
+        in_warn = (
+            not in_sync
+            and self.config.warn_tolerance_ms > self.config.in_sync_tolerance_ms
+            and abs_err <= self.config.warn_tolerance_ms
+        )
+        color = "#2ecc71" if in_sync else ("#f1c40f" if in_warn else "#ff3b30")
         self.canvas.itemconfig(self.needle, fill=color)
         self.canvas.itemconfig(self.counterweight, fill=color)
         return in_sync
@@ -1016,8 +1054,9 @@ class OffsetStripChart(tk.Frame):
         t_min = now - self.window_sec
 
         sync_tol = self.config.in_sync_tolerance_ms
+        warn_tol = self.config.warn_tolerance_ms
         visible: dict[str, list[tuple[float, float]]] = {}
-        max_abs = sync_tol
+        max_abs = max(sync_tol, warn_tol) if warn_tol > sync_tol else sync_tol
         for server, buf in self.history.items():
             pts = [(t, v) for (t, v) in buf if t >= t_min]
             visible[server] = pts
@@ -1034,6 +1073,15 @@ class OffsetStripChart(tk.Frame):
         def to_y(val: float) -> float:
             clamped = max(-y_max, min(y_max, val))
             return top + (1.0 - (clamped + y_max) / (2.0 * y_max)) * ph
+
+        # Yellow caution band (+/- warn_tolerance_ms) behind green sync band
+        if warn_tol > sync_tol:
+            wy_hi = to_y(min(y_max, warn_tol))
+            wy_lo = to_y(max(-y_max, -warn_tol))
+            if wy_lo - wy_hi < 2:
+                mid = (wy_hi + wy_lo) / 2.0
+                wy_hi, wy_lo = mid - 1, mid + 1
+            c.create_rectangle(left, wy_hi, left + pw, wy_lo, fill="#2a2410", outline="")
 
         # Green sync band (+/- in_sync_tolerance_ms)
         y_hi = to_y(min(y_max, sync_tol))
@@ -1124,9 +1172,17 @@ class SynchroscopeApp:
         top_bar = tk.Frame(root, bg="#202326", padx=12, pady=7)
         top_bar.pack(fill=tk.X)
 
+        if self.config.warn_tolerance_ms > self.config.in_sync_tolerance_ms:
+            band_text = (
+                f"Sync: ±{self.config.in_sync_tolerance_ms:g} ms"
+                f" / Warn: ±{self.config.warn_tolerance_ms:g} ms"
+            )
+        else:
+            band_text = f"Sync band: ±{self.config.in_sync_tolerance_ms:g} ms"
+
         tk.Label(
             top_bar,
-            text=f"Source: {source_label}  |  Sync band: ±{self.config.in_sync_tolerance_ms:g} ms",
+            text=f"Source: {source_label}  |  {band_text}",
             bg="#202326",
             fg="#9aa0a6",
             font=("Consolas", 9),
