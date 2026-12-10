@@ -636,6 +636,66 @@ class TestTkinterUIAndRegressions(unittest.TestCase):
         self.assertEqual([r[2] for r in rows[1:]], ["0.250", "-1.125", "-0.900"])
         self.assertTrue(all(r[0].endswith("+00:00") for r in rows[1:]))
 
+    def test_yellow_warn_arc_scales_behind_green_and_colors_needle(self):
+        """Regression: yellow +/-1ms caution arc scales with range, hides at 0, and colors needle yellow."""
+        with mock.patch.object(nts.SynchroscopeDial, "_poll_loop", return_value=None):
+            dial = nts.SynchroscopeDial(
+                self.root,
+                server="192.168.1.28",
+                trace_color="#ff9f43",
+                size=330,
+                full_scale_ms=5.0,
+                auto_scale=False,
+            )
+
+        # Default warn=1.0ms on +/-5ms scale -> +/-30 deg (start=60, extent=60)
+        self.assertEqual(dial.canvas.itemcget(dial.warn_arc_id, "state"), "normal")
+        self.assertAlmostEqual(float(dial.canvas.itemcget(dial.warn_arc_id, "start")), 60.0, places=2)
+        self.assertAlmostEqual(float(dial.canvas.itemcget(dial.warn_arc_id, "extent")), 60.0, places=2)
+
+        # On +/-2ms scale -> +/-75 deg (start=15, extent=150)
+        dial.set_scale(2.0, auto=False)
+        self.assertAlmostEqual(float(dial.canvas.itemcget(dial.warn_arc_id, "start")), 15.0, places=2)
+        self.assertAlmostEqual(float(dial.canvas.itemcget(dial.warn_arc_id, "extent")), 150.0, places=2)
+
+        # On +/-1ms scale -> full +/-150 deg (start=300 [equiv -60], extent=300)
+        dial.set_scale(1.0, auto=False)
+        self.assertAlmostEqual(float(dial.canvas.itemcget(dial.warn_arc_id, "start")), 300.0, places=2)
+        self.assertAlmostEqual(float(dial.canvas.itemcget(dial.warn_arc_id, "extent")), 300.0, places=2)
+
+        # Offset -0.75 ms (between 0.5 and 1.0 ms) -> yellow needle, still SLOW
+        dial._enqueue((
+            "ok",
+            {
+                "local_error_ms": -0.75,
+                "delay_ms": 0.5,
+                "stratum": 2,
+                "leap": 0,
+                "ref_id": "193.0.0.229",
+                "ts": time.monotonic(),
+                "is_lan": True,
+                "interval": 1.0,
+                "kod": None,
+            },
+        ))
+        dial.process_updates()
+        self.assertEqual(dial.canvas.itemcget(dial.needle, "fill"), "#f1c40f")
+        self.assertIn("SLOW", dial.canvas.itemcget(dial.status_text, "text"))
+
+        # Disabling warn band (warn_tolerance_ms = 0) hides the yellow arc
+        cfg_no_warn = nts.AppConfig(warn_tolerance_ms=0.0)
+        with mock.patch.object(nts.SynchroscopeDial, "_poll_loop", return_value=None):
+            dial_off = nts.SynchroscopeDial(
+                self.root,
+                server="192.168.1.28",
+                trace_color="#ff9f43",
+                size=330,
+                full_scale_ms=5.0,
+                auto_scale=False,
+                config=cfg_no_warn,
+            )
+        self.assertEqual(dial_off.canvas.itemcget(dial_off.warn_arc_id, "state"), "hidden")
+
 
 class TestConfigFile(unittest.TestCase):
     """Unit & regression tests for ntpsynchroscope.conf loading and CLI config overrides."""
